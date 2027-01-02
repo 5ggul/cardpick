@@ -49,9 +49,27 @@ jobs:
                   order by pg_relation_size(c.oid) desc limit 20
                   """)
                   for r in cur.fetchall(): print("index",r,flush=True)
+                  cur.execute("""
+                  select c.relname, pg_get_indexdef(c.oid),
+                         i.indisunique,i.indisprimary,i.indisvalid,
+                         exists(select 1 from pg_constraint co where co.conindid=c.oid)
+                  from pg_class c join pg_index i on i.indexrelid=c.oid
+                  join pg_class t on t.oid=i.indrelid join pg_namespace n on n.oid=t.relnamespace
+                  where n.nspname='public' and t.relname='prices'
+                  order by c.relname
+                  """)
+                  for r in cur.fetchall(): print("definition",r,flush=True)
+                  cur.execute("select source,count(*),min(fetched_at)::date,max(fetched_at)::date from public.prices group by source")
+                  for r in cur.fetchall(): print("history",r,flush=True)
+                  cur.execute("set local role anon")
+                  cur.execute("select count(*) from public.cards where game='pokemon' and set_code='PAR'")
+                  print("anon_catalog_rows",cur.fetchone()[0],flush=True)
+                  cur.execute("select count(*) from public.cards where slug='phanpy-205' and game='pokemon'")
+                  print("anon_card_rows",cur.fetchone()[0],flush=True)
               conn.rollback()
               conn.close()
           except Exception as e:
               print("Diagnosis failed:",type(e).__name__,getattr(e,"pgcode",None),flush=True)
               raise SystemExit(1)
           PY
+
