@@ -3,14 +3,14 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: 'Read-only database size diagnosis'
+        description: 'Remove one verified redundant price index'
         required: true
-        default: 'diagnose-db-size'
+        default: 'repair-redundant-price-index'
 permissions:
   contents: read
 jobs:
-  diagnose:
-    if: github.event.inputs.job == 'diagnose-db-size'
+  repair:
+    if: github.event.inputs.job == 'repair-redundant-price-index'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -18,58 +18,53 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install psycopg2-binary==2.9.11
-      - name: Read-only size diagnostics (no row data)
+      - name: Reclaim redundant index only (no table rows changed)
         env:
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
         run: |
           python - <<'PY'
-          import os, psycopg2, json
+          import os, psycopg2
           try:
-              conn = psycopg2.connect(host="aws-1-ap-northeast-2.pooler.supabase.com", port=6543, user="postgres.aqxrmdratnkffvivguqs", password=os.environ["SUPABASE_DB_PASSWORD"], dbname="postgres", sslmode="require", connect_timeout=15)
-              conn.set_session(readonly=True, autocommit=False)
-              with conn.cursor() as cur:
-                  cur.execute("set local statement_timeout='10s'")
-                  cur.execute("select pg_database_size(current_database()), current_setting('transaction_read_only')")
-                  print("database_bytes,read_only",cur.fetchone(),flush=True)
-                  cur.execute("""
-                  select c.relname, pg_total_relation_size(c.oid), pg_relation_size(c.oid),
-                         pg_indexes_size(c.oid), coalesce(s.n_live_tup,0), coalesce(s.n_dead_tup,0)
-                  from pg_class c join pg_namespace n on n.oid=c.relnamespace
-                  left join pg_stat_all_tables s on s.relid=c.oid
-                  where n.nspname='public' and c.relname in ('prices','cards','card_price_trust','card_price_summary_best','card_price_summary','hot_cards','search_logs','search_trends')
-                  order by pg_total_relation_size(c.oid) desc
-                  """)
-                  for r in cur.fetchall(): print("relation",r,flush=True)
-                  cur.execute("""
-                  select c.relname, pg_relation_size(c.oid), coalesce(s.idx_scan,0)
-                  from pg_class c join pg_index i on i.indexrelid=c.oid
-                  join pg_class t on t.oid=i.indrelid join pg_namespace n on n.oid=t.relnamespace
-                  left join pg_stat_user_indexes s on s.indexrelid=c.oid
-                  where n.nspname='public' and t.relname in ('prices','cards')
-                  order by pg_relation_size(c.oid) desc limit 20
-                  """)
-                  for r in cur.fetchall(): print("index",r,flush=True)
-                  cur.execute("""
-                  select c.relname, pg_get_indexdef(c.oid),
-                         i.indisunique,i.indisprimary,i.indisvalid,
-                         exists(select 1 from pg_constraint co where co.conindid=c.oid)
-                  from pg_class c join pg_index i on i.indexrelid=c.oid
-                  join pg_class t on t.oid=i.indrelid join pg_namespace n on n.oid=t.relnamespace
-                  where n.nspname='public' and t.relname='prices'
-                  order by c.relname
-                  """)
-                  for r in cur.fetchall(): print("definition",r,flush=True)
-                  cur.execute("select source,count(*),min(fetched_at)::date,max(fetched_at)::date from public.prices group by source")
-                  for r in cur.fetchall(): print("history",r,flush=True)
-                  cur.execute("set local role anon")
-                  cur.execute("select count(*) from public.cards where game='pokemon' and set_code='PAR'")
-                  print("anon_catalog_rows",cur.fetchone()[0],flush=True)
-                  cur.execute("select count(*) from public.cards where slug='phanpy-205' and game='pokemon'")
-                  print("anon_card_rows",cur.fetchone()[0],flush=True)
-              conn.rollback()
+              conn=psycopg2.connect(host="aws-1-ap-northeast-2.pooler.supabase.com",port=5432,user="postgres.aqxrmdratnkffvivguqs",password=os.environ["SUPABASE_DB_PASSWORD"],dbname="postgres",sslmode="require",connect_timeout=15)
+              conn.autocommit=True
+              cur=conn.cursor()
+              cur.execute("set lock_timeout='5s'")
+              cur.execute("set statement_timeout='60s'")
+              cur.execute("select pg_database_size(current_database())")
+              before=cur.fetchone()[0]
+              cur.execute("""
+              select c.relname, substring(pg_get_indexdef(c.oid) from ' ON .*$'),
+                  i.indisunique,i.indisprimary,i.indisvalid,i.indisready,i.indisclustered,i.indisreplident,
+                  exists(select 1 from pg_constraint co where co.conindid=c.oid),
+                  c.relkind, c.reltablespace, c.reloptions, c.relam, i.indcollation::text, i.indclass::text, i.indoption::text,
+                  pg_relation_size(c.oid)
+              from pg_class c join pg_index i on i.indexrelid=c.oid
+              join pg_class t on t.oid=i.indrelid join pg_namespace n on n.oid=t.relnamespace
+              join pg_namespace ni on ni.oid=c.relnamespace
+              where n.nspname='public' and ni.nspname='public' and t.relname='prices'
+              and c.relname in ('prices_card_fetched_idx','idx_prices_slug_fetched')
+              """)
+              rows={r[0]:r[1:] for r in cur.fetchall()}
+              assert set(rows)=={'prices_card_fetched_idx','idx_prices_slug_fetched'},'expected both indexes'
+              gone=rows['prices_card_fetched_idx']; keep=rows['idx_prices_slug_fetched']
+              assert gone[:-1]==keep[:-1], 'index metadata differs'
+              assert gone[0]==' ON public.prices USING btree (card_slug, fetched_at DESC)', 'unexpected index definition'
+              assert gone[1:9]==(False,False,True,True,False,False,False,'i'), 'unsafe index flags'
+              print('before_bytes',before,'reclaim_index_bytes',gone[-1],flush=True)
+              cur.execute("drop index concurrently public.prices_card_fetched_idx")
+              cur.execute("select pg_database_size(current_database()),to_regclass('public.prices_card_fetched_idx') is null, to_regclass('public.idx_prices_slug_fetched') is not null")
+              after,removed,kept=cur.fetchone()
+              assert removed and kept,'post-verify index state mismatch'
+              print('after_bytes',after,'removed',removed,'kept',kept,flush=True)
+              cur.execute("begin read only")
+              cur.execute("set local role anon")
+              cur.execute("select count(*) from public.cards where game='pokemon' and set_code='PAR'")
+              print('anon_catalog_rows',cur.fetchone()[0],flush=True)
+              cur.execute("select count(*) from public.cards where slug='phanpy-205' and game='pokemon'")
+              print('anon_card_rows',cur.fetchone()[0],flush=True)
+              cur.execute("rollback")
               conn.close()
           except Exception as e:
-              print("Diagnosis failed:",type(e).__name__,getattr(e,"pgcode",None),flush=True)
+              print("Repair stopped:",type(e).__name__,getattr(e,"pgcode",None),str(e) if isinstance(e,AssertionError) else "",flush=True)
               raise SystemExit(1)
           PY
-
