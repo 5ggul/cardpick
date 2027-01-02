@@ -61,7 +61,7 @@ create table if not exists public.prices (
   exchange_rate numeric,
   fetched_at timestamptz default now()
 );
-create index if not exists prices_card_fetched_idx on public.prices(card_slug, fetched_at desc);
+create index if not exists idx_prices_slug_fetched on public.prices(card_slug, fetched_at desc);
 create index if not exists prices_card_source_idx on public.prices(card_slug, source, variant);
 alter table public.prices enable row level security;
 drop policy if exists "prices_select_all" on public.prices;
